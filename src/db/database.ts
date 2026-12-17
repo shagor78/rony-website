@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { Pool } from 'pg';
 import {
   INITIAL_BLOG_CATEGORIES,
@@ -18,26 +17,49 @@ import { slugify } from '../utils/portfolioLogic.ts';
 
 export type SqlParam = string | number | boolean | null;
 
+interface SqliteStatement {
+  all: (...params: SqlParam[]) => unknown[];
+  get: (...params: SqlParam[]) => unknown;
+  run: (...params: SqlParam[]) => unknown;
+}
+
+interface SqliteDb {
+  exec: (sql: string) => void;
+  prepare: (sql: string) => SqliteStatement;
+}
+
 class DatabaseAdapter {
   private pgPool: Pool | null = null;
-  private sqlite: DatabaseSync | null = null;
+  private sqlite: SqliteDb | null = null;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
+  private fallbackMode = false;
 
   get isPostgres(): boolean {
     return Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim());
   }
 
-  private getSqlite(): DatabaseSync {
-    if (!this.sqlite) {
-      const dataDir = path.resolve(process.cwd(), 'data');
+  get isFallback(): boolean {
+    return this.fallbackMode;
+  }
+
+  private async tryInitSqlite(): Promise<SqliteDb | null> {
+    if (this.sqlite) return this.sqlite;
+    try {
+      const sqliteMod = await import('node:sqlite');
+      const DatabaseSync = sqliteMod.DatabaseSync;
+      const isVercel = Boolean(process.env.VERCEL);
+      const dataDir = isVercel ? '/tmp/md-roni-data' : path.resolve(process.cwd(), 'data');
       fs.mkdirSync(dataDir, { recursive: true });
       const dbPath = path.join(dataDir, 'portfolio.db');
-      this.sqlite = new DatabaseSync(dbPath);
-      this.sqlite.exec('PRAGMA foreign_keys = ON;');
-      this.sqlite.exec('PRAGMA journal_mode = WAL;');
+      const instance = new DatabaseSync(dbPath) as unknown as SqliteDb;
+      instance.exec('PRAGMA foreign_keys = ON;');
+      instance.exec('PRAGMA journal_mode = WAL;');
+      this.sqlite = instance;
+      return this.sqlite;
+    } catch {
+      return null;
     }
-    return this.sqlite;
   }
 
   private getPgPool(): Pool {
@@ -67,6 +89,14 @@ class DatabaseAdapter {
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
+      if (!this.isPostgres) {
+        const sqlite = await this.tryInitSqlite();
+        if (!sqlite) {
+          this.fallbackMode = true;
+          this.initialized = true;
+          return;
+        }
+      }
       await this.createTables();
       await this.seedIfEmpty();
       this.initialized = true;
@@ -77,12 +107,15 @@ class DatabaseAdapter {
 
   async queryAll<T = Record<string, unknown>>(sql: string, params: SqlParam[] = []): Promise<T[]> {
     await this.ensureInitialized();
+    if (this.fallbackMode) return [];
     if (this.isPostgres) {
       const res = await this.getPgPool().query(sql, params);
       return res.rows as T[];
     }
+    const sqlite = await this.tryInitSqlite();
+    if (!sqlite) return [];
     const { sql: sqliteSql, params: sqliteParams } = this.toSqliteSql(sql, params);
-    const stmt = this.getSqlite().prepare(sqliteSql);
+    const stmt = sqlite.prepare(sqliteSql);
     return stmt.all(...sqliteParams) as T[];
   }
 
@@ -96,12 +129,15 @@ class DatabaseAdapter {
 
   async execute(sql: string, params: SqlParam[] = []): Promise<void> {
     await this.ensureInitialized();
+    if (this.fallbackMode) return;
     if (this.isPostgres) {
       await this.getPgPool().query(sql, params);
       return;
     }
+    const sqlite = await this.tryInitSqlite();
+    if (!sqlite) return;
     const { sql: sqliteSql, params: sqliteParams } = this.toSqliteSql(sql, params);
-    const stmt = this.getSqlite().prepare(sqliteSql);
+    const stmt = sqlite.prepare(sqliteSql);
     stmt.run(...sqliteParams);
   }
 
@@ -110,7 +146,8 @@ class DatabaseAdapter {
       await this.getPgPool().query(sql);
       return;
     }
-    this.getSqlite().exec(sql);
+    const sqlite = await this.tryInitSqlite();
+    sqlite?.exec(sql);
   }
 
   private async createTables(): Promise<void> {
@@ -298,8 +335,10 @@ class DatabaseAdapter {
       await this.getPgPool().query(sql, params);
       return;
     }
+    const sqlite = await this.tryInitSqlite();
+    if (!sqlite) return;
     const { sql: sqliteSql, params: sqliteParams } = this.toSqliteSql(sql, params);
-    this.getSqlite().prepare(sqliteSql).run(...sqliteParams);
+    sqlite.prepare(sqliteSql).run(...sqliteParams);
   }
 
   private async getRawOne<T = Record<string, unknown>>(
@@ -310,8 +349,10 @@ class DatabaseAdapter {
       const res = await this.getPgPool().query(sql, params);
       return (res.rows[0] as T) ?? null;
     }
+    const sqlite = await this.tryInitSqlite();
+    if (!sqlite) return null;
     const { sql: sqliteSql, params: sqliteParams } = this.toSqliteSql(sql, params);
-    const row = this.getSqlite().prepare(sqliteSql).get(...sqliteParams);
+    const row = sqlite.prepare(sqliteSql).get(...sqliteParams);
     return (row as T) ?? null;
   }
 
